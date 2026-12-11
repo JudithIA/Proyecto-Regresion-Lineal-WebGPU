@@ -1,0 +1,462 @@
+
+import './style.css'
+import '@tensorflow/tfjs-backend-webgl'
+import * as tf from '@tensorflow/tfjs'
+
+document.querySelector('#app').innerHTML = `
+  <main class="container">
+    <h1>Comparación de Regresión Lineal</h1>
+    <p class="subtitle">
+      Implementación propia con WebGPU frente a TensorFlow.js
+    </p>
+
+    <section class="panel">
+      <h2>Configuración experimental</h2>
+      <p><strong>Observaciones:</strong> 128</p>
+      <p><strong>Iteraciones:</strong> 500</p>
+      <p><strong>Tasa de aprendizaje:</strong> 0.1</p>
+      <p><strong>Relación original:</strong> y = 3x + 5</p>
+
+      <button id="compareButton">
+        Ejecutar comparación
+      </button>
+
+      <p id="status">Esperando ejecución...</p>
+
+      <div id="results"></div>
+    </section>
+  </main>
+`
+
+const status = document.querySelector('#status')
+const results = document.querySelector('#results')
+const compareButton = document.querySelector('#compareButton')
+
+const N = 128
+const ITERATIONS = 500
+const LEARNING_RATE = 0.1
+
+// Generar exactamente los mismos datos para ambos modelos
+function generateData() {
+  const x = new Float32Array(N)
+  const y = new Float32Array(N)
+
+  for (let i = 0; i < N; i++) {
+    x[i] = i / (N - 1)
+    y[i] = 3 * x[i] + 5
+  }
+
+  return { x, y }
+}
+
+// Calcular MSE usando los parámetros finales
+function calculateMSE(x, y, w, b) {
+  let sum = 0
+
+  for (let i = 0; i < x.length; i++) {
+    const prediction = w * x[i] + b
+    const error = prediction - y[i]
+    sum += error * error
+  }
+
+  return sum / x.length
+}
+
+// ========================================
+// MODELO 1: WEBGPU + WGSL
+// ========================================
+
+async function trainWebGPU(x, y) {
+  if (!navigator.gpu) {
+    throw new Error('WebGPU no está disponible.')
+  }
+
+  const adapter = await navigator.gpu.requestAdapter()
+
+  if (!adapter) {
+    throw new Error('No se encontró una GPU compatible.')
+  }
+
+  const device = await adapter.requestDevice()
+
+  try {
+    function createBuffer(data, extraUsage = 0) {
+      const buffer = device.createBuffer({
+        size: data.byteLength,
+        usage:
+          GPUBufferUsage.STORAGE |
+          GPUBufferUsage.COPY_DST |
+          extraUsage
+      })
+
+      device.queue.writeBuffer(buffer, 0, data)
+      return buffer
+    }
+
+    const xBuffer = createBuffer(x)
+    const yBuffer = createBuffer(y)
+
+    const paramsBuffer = createBuffer(
+      new Float32Array([0, 0, 0, 0]),
+      GPUBufferUsage.COPY_SRC
+    )
+
+    const gradWBuffer = device.createBuffer({
+      size: N * 4,
+      usage: GPUBufferUsage.STORAGE
+    })
+
+    const gradBBuffer = device.createBuffer({
+      size: N * 4,
+      usage: GPUBufferUsage.STORAGE
+    })
+
+    const configBuffer = device.createBuffer({
+      size: 8,
+      usage:
+        GPUBufferUsage.UNIFORM |
+        GPUBufferUsage.COPY_DST
+    })
+
+    const configData = new ArrayBuffer(8)
+    const configView = new DataView(configData)
+
+    configView.setUint32(0, N, true)
+    configView.setFloat32(4, LEARNING_RATE, true)
+
+    device.queue.writeBuffer(configBuffer, 0, configData)
+
+    // Shader 1: gradientes individuales en paralelo
+    const gradientShader = `
+      struct Config {
+        n: u32,
+        learningRate: f32,
+      }
+
+      @group(0) @binding(0)
+      var<storage, read> xValues: array<f32>;
+
+      @group(0) @binding(1)
+      var<storage, read> yValues: array<f32>;
+
+      @group(0) @binding(2)
+      var<storage, read> params: array<f32>;
+
+      @group(0) @binding(3)
+      var<storage, read_write> gradW: array<f32>;
+
+      @group(0) @binding(4)
+      var<storage, read_write> gradB: array<f32>;
+
+      @group(0) @binding(5)
+      var<uniform> config: Config;
+
+      @compute @workgroup_size(64)
+      fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+        let i = id.x;
+
+        if (i >= config.n) {
+          return;
+        }
+
+        let prediction = params[0] * xValues[i] + params[1];
+        let error = prediction - yValues[i];
+
+        gradW[i] = 2.0 * xValues[i] * error / f32(config.n);
+        gradB[i] = 2.0 * error / f32(config.n);
+      }
+    `
+
+    // Shader 2: acumular y actualizar parámetros
+    const updateShader = `
+      struct Config {
+        n: u32,
+        learningRate: f32,
+      }
+
+      @group(0) @binding(0)
+      var<storage, read_write> params: array<f32>;
+
+      @group(0) @binding(1)
+      var<storage, read> gradW: array<f32>;
+
+      @group(0) @binding(2)
+      var<storage, read> gradB: array<f32>;
+
+      @group(0) @binding(3)
+      var<uniform> config: Config;
+
+      @compute @workgroup_size(1)
+      fn main() {
+        var sumW = 0.0;
+        var sumB = 0.0;
+
+        for (var i = 0u; i < config.n; i = i + 1u) {
+          sumW = sumW + gradW[i];
+          sumB = sumB + gradB[i];
+        }
+
+        params[0] = params[0] - config.learningRate * sumW;
+        params[1] = params[1] - config.learningRate * sumB;
+      }
+    `
+
+    const gradientModule = device.createShaderModule({
+      code: gradientShader
+    })
+
+    const updateModule = device.createShaderModule({
+      code: updateShader
+    })
+
+    const gradientPipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: {
+        module: gradientModule,
+        entryPoint: 'main'
+      }
+    })
+
+    const updatePipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: {
+        module: updateModule,
+        entryPoint: 'main'
+      }
+    })
+
+    const gradientGroup = device.createBindGroup({
+      layout: gradientPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: xBuffer } },
+        { binding: 1, resource: { buffer: yBuffer } },
+        { binding: 2, resource: { buffer: paramsBuffer } },
+        { binding: 3, resource: { buffer: gradWBuffer } },
+        { binding: 4, resource: { buffer: gradBBuffer } },
+        { binding: 5, resource: { buffer: configBuffer } }
+      ]
+    })
+
+    const updateGroup = device.createBindGroup({
+      layout: updatePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: paramsBuffer } },
+        { binding: 1, resource: { buffer: gradWBuffer } },
+        { binding: 2, resource: { buffer: gradBBuffer } },
+        { binding: 3, resource: { buffer: configBuffer } }
+      ]
+    })
+
+    const readBuffer = device.createBuffer({
+      size: 16,
+      usage:
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.MAP_READ
+    })
+
+    const startTime = performance.now()
+
+    const encoder = device.createCommandEncoder()
+
+    for (let step = 0; step < ITERATIONS; step++) {
+      const gradientPass = encoder.beginComputePass()
+
+      gradientPass.setPipeline(gradientPipeline)
+      gradientPass.setBindGroup(0, gradientGroup)
+      gradientPass.dispatchWorkgroups(Math.ceil(N / 64))
+      gradientPass.end()
+
+      const updatePass = encoder.beginComputePass()
+
+      updatePass.setPipeline(updatePipeline)
+      updatePass.setBindGroup(0, updateGroup)
+      updatePass.dispatchWorkgroups(1)
+      updatePass.end()
+    }
+
+    encoder.copyBufferToBuffer(
+      paramsBuffer, 0,
+      readBuffer, 0,
+      16
+    )
+
+    device.queue.submit([encoder.finish()])
+
+    await readBuffer.mapAsync(GPUMapMode.READ)
+
+    const finalParams = new Float32Array(
+      readBuffer.getMappedRange()
+    ).slice()
+
+    const elapsedTime = performance.now() - startTime
+
+    readBuffer.unmap()
+
+    const w = finalParams[0]
+    const b = finalParams[1]
+
+    return {
+      slope: w,
+      intercept: b,
+      mse: calculateMSE(x, y, w, b),
+      time: elapsedTime,
+      backend: 'WebGPU + WGSL'
+    }
+
+  } finally {
+    device.destroy()
+  }
+}
+
+// ========================================
+// MODELO 2: TENSORFLOW.JS + WEBGL
+// ========================================
+
+async function trainTensorFlow(x, y) {
+  await tf.setBackend('webgl')
+  await tf.ready()
+
+  const xTensor = tf.tensor1d(x)
+  const yTensor = tf.tensor1d(y)
+
+  const w = tf.variable(tf.scalar(0))
+  const b = tf.variable(tf.scalar(0))
+
+  const optimizer = tf.train.sgd(LEARNING_RATE)
+
+  try {
+    const startTime = performance.now()
+
+    for (let step = 0; step < ITERATIONS; step++) {
+      optimizer.minimize(() => {
+        const predictions = xTensor.mul(w).add(b)
+        const errors = predictions.sub(yTensor)
+
+        return tf.mean(tf.square(errors))
+      })
+    }
+
+    // Recuperar los parámetros aprendidos
+    const wValue = (await w.data())[0]
+    const bValue = (await b.data())[0]
+
+    const elapsedTime = performance.now() - startTime
+
+    const mseTensor = tf.tidy(() => {
+      const predictions = xTensor.mul(w).add(b)
+      return tf.mean(tf.square(predictions.sub(yTensor)))
+    })
+
+    const mse = (await mseTensor.data())[0]
+
+    mseTensor.dispose()
+
+    return {
+      slope: wValue,
+      intercept: bValue,
+      mse,
+      time: elapsedTime,
+      backend: tf.getBackend()
+    }
+
+  } finally {
+    xTensor.dispose()
+    yTensor.dispose()
+    w.dispose()
+    b.dispose()
+    optimizer.dispose()
+  }
+}
+
+// ========================================
+// EJECUTAR Y COMPARAR
+// ========================================
+
+async function runComparison() {
+  compareButton.disabled = true
+  results.innerHTML = ''
+
+  try {
+    const { x, y } = generateData()
+
+    status.textContent = 'Entrenando modelo WebGPU...'
+
+    const webgpuResult = await trainWebGPU(x, y)
+
+    status.textContent = 'Entrenando modelo TensorFlow.js...'
+
+    const tensorflowResult = await trainTensorFlow(x, y)
+
+    const difference =
+      ((tensorflowResult.time - webgpuResult.time) /
+      tensorflowResult.time) * 100
+
+    const faster =
+      webgpuResult.time < tensorflowResult.time
+        ? 'WebGPU'
+        : 'TensorFlow.js'
+
+    status.textContent = 'Comparación finalizada correctamente.'
+
+    results.innerHTML = `
+      <h2>Resultados comparativos</h2>
+
+      <div class="comparison-grid">
+        <div class="result-card">
+          <h3>WebGPU + WGSL</h3>
+          <p>Pendiente: <strong>${webgpuResult.slope.toFixed(5)}</strong></p>
+          <p>Intercepto: <strong>${webgpuResult.intercept.toFixed(5)}</strong></p>
+          <p>MSE: <strong>${webgpuResult.mse.toExponential(5)}</strong></p>
+          <p>Tiempo: <strong>${webgpuResult.time.toFixed(3)} ms</strong></p>
+          <p>Backend: ${webgpuResult.backend}</p>
+        </div>
+
+        <div class="result-card">
+          <h3>TensorFlow.js</h3>
+          <p>Pendiente: <strong>${tensorflowResult.slope.toFixed(5)}</strong></p>
+          <p>Intercepto: <strong>${tensorflowResult.intercept.toFixed(5)}</strong></p>
+          <p>MSE: <strong>${tensorflowResult.mse.toExponential(5)}</strong></p>
+          <p>Tiempo: <strong>${tensorflowResult.time.toFixed(3)} ms</strong></p>
+          <p>Backend: ${tensorflowResult.backend}</p>
+        </div>
+      </div>
+
+      <h3>Análisis de rendimiento</h3>
+
+      <p>Implementación con menor tiempo en esta ejecución:
+        <strong>${faster}</strong>
+      </p>
+
+      <p>Diferencia relativa de tiempo:
+        <strong>${difference.toFixed(2)}%</strong>
+      </p>
+
+      <p class="success">
+        Ambos modelos completaron el entrenamiento.
+      </p>
+
+      <p class="note">
+        Estos tiempos corresponden a una ejecución inicial.
+        Se necesitan varias repeticiones y controlar el calentamiento
+        de los motores para obtener una comparación rigurosa.
+      </p>
+    `
+
+    console.log('Resultados WebGPU:', webgpuResult)
+    console.log('Resultados TensorFlow.js:', tensorflowResult)
+
+  } catch (error) {
+    status.textContent = 'Error durante la comparación.'
+
+    results.innerHTML = `
+      <p class="error">${error.message}</p>
+    `
+
+    console.error(error)
+
+  } finally {
+    compareButton.disabled = false
+  }
+}
+
+compareButton.addEventListener('click', runComparison)
