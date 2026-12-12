@@ -1,6 +1,6 @@
 # Artículo: Regresión Lineal Vectorizada con WebGPU
 
-Este proyecto conserva la plantilla Typst institucional proporcionada por el profesor. Se adaptaron los datos de portada, las secciones académicas y las referencias para el proyecto final.
+Este proyecto contiene el artículo académico desarrollado para el proyecto final de la asignatura Aprendizaje Automático. Para su elaboración se utilizó la plantilla Typst proporcionada por el profesor, adaptando la portada, el contenido y las referencias al tema de regresión lineal vectorizada con WebGPU.
 
 ## Archivos principales
 - `main.typ`: punto de entrada del documento.
